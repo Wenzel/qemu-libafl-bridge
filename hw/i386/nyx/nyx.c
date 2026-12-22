@@ -75,6 +75,7 @@ enum {
 #define NYX_AGENT_MAGIC   0x4178794e
 #define NYX_AGENT_VERSION 1
 #define NYX_MODE_64       0
+#define NYX_MODE_32       1
 
 typedef struct NyxHostConfig {
     uint32_t magic;
@@ -321,22 +322,21 @@ static void nyx_submit_cr3(NyxState *s, CPUState *cpu, uint64_t arg)
 }
 
 /*
- * "Next input" sync point: report the last result, fetch the next payload
- * into the agent's buffer and start the clock. The vCPU must be in the address
- * space that called GET_PAYLOAD, which holds right after NEXT_PAYLOAD.
+ * Fetch the next payload into the agent's buffer. The vCPU must be in the
+ * address space that called GET_PAYLOAD, which holds right after NEXT_PAYLOAD.
  */
-static void nyx_next_input(NyxState *s, CPUState *cpu)
+static void nyx_load_payload(NyxState *s, CPUState *cpu)
 {
-    uint32_t len;
+    uint32_t len = MIN((uint32_t)ldl_le_p(s->payload),
+                       s->input_buffer_size - sizeof(uint32_t));
 
-    nyx_sync(s);
-
-    len = MIN((uint32_t)ldl_le_p(s->payload),
-              s->input_buffer_size - sizeof(len));
     cpu_synchronize_state(cpu);
     nyx_guest_rw(s, cpu, s->payload_vaddr, s->payload, sizeof(len) + len, true,
                  "payload buffer");
+}
 
+static void nyx_start_clock(NyxState *s)
+{
     s->exec_start_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
     if (s->timeout_us) {
         timer_mod(s->timer, s->exec_start_us + s->timeout_us);
@@ -413,22 +413,29 @@ static void nyx_bh(void *opaque)
         nyx_snapshot_create();
         s->fuzzing = true;
         r->state = NYX_STATE_FUZZING;
-    } else {
-        if (request == NYX_REQ_TIMEOUT) {
-            nyx_end_exec(s, cpu, NYX_RC_TIMEOUT);
-        } else if (request == NYX_REQ_GUEST_STOP) {
-            nyx_guest_stop(s, cpu);
-        }
-        r->dirty_pages = nyx_snapshot_restore();
-        r->reloaded = 1;
+    } else if (request == NYX_REQ_TIMEOUT) {
+        nyx_end_exec(s, cpu, NYX_RC_TIMEOUT);
+    } else if (request == NYX_REQ_GUEST_STOP) {
+        nyx_guest_stop(s, cpu);
     }
+    nyx_sync(s);
 
-    nyx_next_input(s, cpu);
+    /*
+     * The restore sets the guest TSC, which then runs in host time: nothing
+     * slow, the frontend least of all, may come between it and vm_start().
+     * It also precedes the first execution, so that all of them start from the
+     * same just-restored state. dirty_pages thus reaches the frontend with the
+     * result of the execution that follows the restore.
+     */
+    r->dirty_pages = nyx_snapshot_restore();
+    r->reloaded = 1;
+    nyx_load_payload(s, cpu);
     if (s->fast_acquire) {
         /* The guest resumes after USER_FAST_ACQUIRE: do its second half. */
         nyx_submit_cr3(s, cpu, s->fast_acquire_arg);
         nyx_acquire(s, cpu);
     }
+    nyx_start_clock(s);
 
     if (runstate_check(RUN_STATE_SHUTDOWN)) {
         /* There is no transition from shutdown to running. */
@@ -482,7 +489,9 @@ static bool nyx_next_payload(NyxState *s, CPUState *cpu)
     }
     if (s->fuzzing) {
         /* Reached only when the last execution ended without a restore. */
-        nyx_next_input(s, cpu);
+        nyx_sync(s);
+        nyx_load_payload(s, cpu);
+        nyx_start_clock(s);
         return true;
     }
 
@@ -770,10 +779,10 @@ static void nyx_hypercall(NyxState *s, CPUState *cpu, uint64_t id, uint64_t arg)
         nyx_sync(s);
         break;
     case NYX_HC_USER_SUBMIT_MODE:
+        /* Nothing to set up: the decoder follows the mode from the trace. */
         nyx_pre_fuzz_only(s, "USER_SUBMIT_MODE");
-        if (arg != NYX_MODE_64) {
-            nyx_abort(s, "USER_SUBMIT_MODE %" PRIu64 ": only 64-bit targets "
-                      "are supported", arg);
+        if (arg != NYX_MODE_64 && arg != NYX_MODE_32) {
+            nyx_abort(s, "USER_SUBMIT_MODE %" PRIu64 " is not supported", arg);
         }
         break;
     case NYX_HC_RANGE_SUBMIT:
