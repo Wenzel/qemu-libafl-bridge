@@ -37,7 +37,6 @@
 #include "qemu/main-loop.h"
 #include "system/hw_accel.h"
 #include "system/system.h"
-#include "libafl/hooks/cpu_run.h"
 #include "target/i386/cpu.h"
 #include "nyx.h"
 
@@ -105,6 +104,7 @@ static void pt_event_close(void)
         return;
     }
     ioctl(pt.fd, PERF_EVENT_IOC_DISABLE, 0);
+    qemu_set_fd_handler(pt.fd, NULL, NULL, NULL);
     if (pt.aux) {
         munmap(pt.aux, pt.aux_size);
     }
@@ -398,6 +398,8 @@ static void pt_event_set_ip_filter(void)
  * The CR3 match value can only be given when the event is opened, and PT
  * is exclusive per thread: nyx_pt_set_cr3() closes the event, then reopens.
  */
+static void pt_wakeup(void *opaque);
+
 static void pt_event_open(CPUState *cpu)
 {
     /*
@@ -411,7 +413,6 @@ static void pt_event_open(CPUState *cpu)
         .config = PT_CFG,
         .disabled = 1,
     };
-    struct f_owner_ex owner = { F_OWNER_TID, cpu->thread_id };
     size_t page_size = qemu_real_host_page_size();
 
     pt.aux_size = PT_AUX_PAGES * page_size;
@@ -432,17 +433,6 @@ static void pt_event_open(CPUState *cpu)
     pt.fd = pt_perf_event_open(&attr, cpu->thread_id);
     if (pt.fd < 0) {
         pt_fatal(errno, "perf_event_open(intel_pt)");
-    }
-
-    /*
-     * Turn the wakeups into vCPU kicks, so that a guest that runs for long
-     * without an exit to QEMU is drained by nyx_pt_post_run() before the
-     * area fills up and the kernel disables the event.
-     */
-    if (fcntl(pt.fd, F_SETOWN_EX, &owner) < 0 ||
-        fcntl(pt.fd, F_SETSIG, SIG_IPI) < 0 ||
-        fcntl(pt.fd, F_SETFL, O_RDWR | O_ASYNC) < 0) {
-        pt_fatal(errno, "perf event signal setup");
     }
 
     pt.base_size = (1 + PT_DATA_PAGES) * page_size;
@@ -470,6 +460,7 @@ static void pt_event_open(CPUState *cpu)
         memcpy(pt.staging, pt_psb_header, sizeof(pt_psb_header));
     }
     pt_event_set_ip_filter();
+    qemu_set_fd_handler(pt.fd, pt_wakeup, NULL, cpu);
 }
 
 /*
@@ -578,24 +569,22 @@ static void pt_drain(CPUState *cpu)
     }
 }
 
-static void nyx_pt_pre_run(uint64_t data, CPUState *cpu)
+/* vCPU thread, outside KVM_RUN, BQL held. */
+static void pt_drain_work(CPUState *cpu, run_on_cpu_data data)
 {
+    if (pt.enabled) {
+        pt_drain(cpu);
+    }
 }
 
 /*
- * Drain on every return from KVM_RUN, to keep the AUX area from filling up.
- * Runs on the vCPU thread without the BQL. pt.enabled is only written on
- * this thread or while it is parked.
+ * The perf fd becomes readable at every AUX watermark. A guest can stay in
+ * KVM_RUN for much longer than the area takes to fill up, when the kernel
+ * disables the event: get the vCPU out to make room.
  */
-static void nyx_pt_post_run(uint64_t data, CPUState *cpu)
+static void pt_wakeup(void *opaque)
 {
-    if (!pt.enabled ||
-        qatomic_read(&pt.base->aux_head) == pt.base->aux_tail) {
-        return;
-    }
-    bql_lock();
-    pt_drain(cpu);
-    bql_unlock();
+    async_run_on_cpu(opaque, pt_drain_work, RUN_ON_CPU_NULL);
 }
 
 static void pt_count_bb(void *opaque, disassembler_mode_t mode,
@@ -643,7 +632,6 @@ bool nyx_pt_init(const NyxPtConfig *cfg, Error **errp)
     pt.bitmap = cfg->bitmap;
     pt.bitmap_size = cfg->bitmap_size;
 
-    libafl_hook_cpu_run_add(nyx_pt_pre_run, nyx_pt_post_run, 0);
     qemu_add_exit_notifier(&pt_exit_notifier);
     return true;
 }

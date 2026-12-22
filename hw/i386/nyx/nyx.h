@@ -57,7 +57,7 @@ typedef struct NyxPtResult {
     uint64_t page_fault_addr;
 } NyxPtResult;
 
-/* Host preflight, CR3 filter mode selection, run-loop hooks, page cache. */
+/* Host preflight, CR3 filter mode selection, page cache. */
 bool nyx_pt_init(const NyxPtConfig *cfg, Error **errp);
 
 /*
