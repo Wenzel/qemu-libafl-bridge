@@ -429,8 +429,21 @@ static void pt_event_open(CPUState *cpu)
         attr.config1 = pt.cr3;
     }
 
-    /* cpu -1: the event follows the vCPU thread across host CPUs. */
-    pt.fd = pt_perf_event_open(&attr, cpu->thread_id);
+    /*
+     * cpu -1: the event follows the vCPU thread across host CPUs.
+     *
+     * EBUSY: PT is exclusive per thread, and the event pt_event_close() just
+     * closed lives on while the main loop sleeps in poll() on its fd. The
+     * notify from qemu_set_fd_handler() ends that poll within microseconds;
+     * anything that holds PT for a second is someone else's event.
+     */
+    for (int i = 0; ; i++) {
+        pt.fd = pt_perf_event_open(&attr, cpu->thread_id);
+        if (pt.fd >= 0 || errno != EBUSY || i == 1000) {
+            break;
+        }
+        g_usleep(1000);
+    }
     if (pt.fd < 0) {
         pt_fatal(errno, "perf_event_open(intel_pt)");
     }
