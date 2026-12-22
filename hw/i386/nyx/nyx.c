@@ -673,7 +673,7 @@ static void nyx_dump_file(NyxState *s, CPUState *cpu, uint64_t arg)
     if (strstr(base, "XXXXXX")) {
         fd = g_mkstemp(path);
     } else {
-        fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC |
+        fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW |
                   (req.append ? O_APPEND : O_TRUNC), 0644);
     }
     if (fd < 0) {
