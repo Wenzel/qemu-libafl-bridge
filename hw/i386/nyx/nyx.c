@@ -18,7 +18,6 @@
  */
 
 #include "qemu/osdep.h"
-#include <linux/kvm.h>
 #include "qapi/error.h"
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
@@ -377,24 +376,23 @@ static void nyx_crash(NyxState *s, CPUState *cpu, uint8_t code,
     nyx_request(s, NYX_REQ_RESTORE);
 }
 
-/* The VM stopped in RUN_STATE_SHUTDOWN or RUN_STATE_GUEST_PANICKED by itself. */
+/*
+ * The VM stopped by itself. Whatever the guest did to get there, it did not
+ * reach RELEASE: a crash, as in QEMU-Nyx.
+ */
 static void nyx_guest_stop(NyxState *s, CPUState *cpu)
 {
-    const char *reason = NULL;
+    const char *reason =
+        runstate_check(RUN_STATE_GUEST_PANICKED) ? "GUEST PANIC\n" :
+        runstate_check(RUN_STATE_INTERNAL_ERROR) ? "KVM INTERNAL ERROR\n" :
+        "GUEST RESET OR SHUTDOWN\n";
 
-    if (runstate_check(RUN_STATE_GUEST_PANICKED)) {
-        reason = "GUEST PANIC\n";
-    } else if (cpu->kvm_run->exit_reason == KVM_EXIT_SHUTDOWN) {
-        reason = "TRIPLE FAULT\n";
-    }
     if (!s->fuzzing) {
         nyx_abort(s, "guest stopped before the fuzzing loop started: %s",
-                  reason ?: "shutdown or reset\n");
+                  reason);
     }
-    if (reason) {
-        nyx_set_misc(s, NYX_RC_CRASH, reason, strlen(reason));
-    }
-    nyx_end_exec(s, cpu, reason ? NYX_RC_CRASH : NYX_RC_SUCCESS);
+    nyx_set_misc(s, NYX_RC_CRASH, reason, strlen(reason));
+    nyx_end_exec(s, cpu, NYX_RC_CRASH);
 }
 
 /* Main thread, VM stopped. */
@@ -437,8 +435,8 @@ static void nyx_bh(void *opaque)
     }
     nyx_start_clock(s);
 
-    if (runstate_check(RUN_STATE_SHUTDOWN)) {
-        /* There is no transition from shutdown to running. */
+    if (runstate_needs_reset()) {
+        /* There is no transition from these states to running. */
         runstate_set(RUN_STATE_PAUSED);
     }
     vm_start();
@@ -452,7 +450,8 @@ static void nyx_vm_state_change(void *opaque, bool running, RunState state)
         return;
     }
     if (s->request == NYX_REQ_NONE) {
-        if (state != RUN_STATE_SHUTDOWN && state != RUN_STATE_GUEST_PANICKED) {
+        if (state != RUN_STATE_SHUTDOWN && state != RUN_STATE_GUEST_PANICKED &&
+            state != RUN_STATE_INTERNAL_ERROR) {
             return; /* somebody else's stop, e.g. the monitor */
         }
         s->request = NYX_REQ_GUEST_STOP;
