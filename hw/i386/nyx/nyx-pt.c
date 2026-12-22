@@ -97,6 +97,33 @@ static struct {
     NyxPtResult res;
 } pt = { .dump_fd = -1, .fd = -1 };
 
+/* Stop the event before its mappings go, and those before the fd. */
+static void pt_event_close(void)
+{
+    if (pt.fd < 0) {
+        return;
+    }
+    ioctl(pt.fd, PERF_EVENT_IOC_DISABLE, 0);
+    if (pt.aux) {
+        munmap(pt.aux, pt.aux_size);
+    }
+    if (pt.base) {
+        munmap(pt.base, pt.base_size);
+    }
+    close(pt.fd);
+    pt.fd = -1;
+    pt.aux = NULL;
+    pt.base = NULL;
+    pt.enabled = false;
+}
+
+/* Fatal errors do not leave an enabled or mapped PT event to exit(). */
+static void pt_fatal(int err, const char *what)
+{
+    pt_event_close();
+    error_setg_errno(&error_fatal, err, "nyx: %s", what);
+}
+
 /*
  * Guest code pages for the decoder, shared by all workers of a campaign:
  * page_cache.addr is a list of guest virtual page addresses (uint64_t),
@@ -117,7 +144,7 @@ static struct {
 static void pc_flock(int op)
 {
     if (RETRY_ON_EINTR(flock(pc.fd_lock, op)) < 0) {
-        error_setg_errno(&error_fatal, errno, "nyx: page cache lock");
+        pt_fatal(errno, "page cache lock");
     }
 }
 
@@ -129,7 +156,7 @@ static void pc_remap(size_t num_pages)
     pc.data = mmap(NULL, num_pages * PC_PAGE_SIZE, PROT_READ, MAP_SHARED,
                    pc.fd_dump, 0);
     if (pc.data == MAP_FAILED) {
-        error_setg_errno(&error_fatal, errno, "nyx: mmap of page_cache.dump");
+        pt_fatal(errno, "mmap of page_cache.dump");
     }
     pc.num_pages = num_pages;
     pc.last_page = UINT64_MAX;
@@ -147,7 +174,7 @@ static void pc_reload(void)
     for (size_t i = pc.num_pages; i < n; i++) {
         if (pread(pc.fd_addr, &addr, sizeof(addr), i * sizeof(addr)) !=
             sizeof(addr)) {
-            error_setg_errno(&error_fatal, errno, "nyx: read page_cache.addr");
+            pt_fatal(errno, "read page_cache.addr");
         }
         /* low bits set: an entry QEMU-Nyx marked as unmapped */
         if (!(addr & (PC_PAGE_SIZE - 1))) {
@@ -186,7 +213,7 @@ static bool pc_append(uint64_t page)
         sizeof(buf) ||
         pwrite(pc.fd_addr, &page, sizeof(page),
                pc.num_pages * sizeof(page)) != sizeof(page)) {
-        error_setg_errno(&error_fatal, errno, "nyx: write to the page cache");
+        pt_fatal(errno, "write to the page cache");
     }
     g_hash_table_insert(pc.lookup, GSIZE_TO_POINTER(page / PC_PAGE_SIZE),
                         GSIZE_TO_POINTER(pc.num_pages + 1));
@@ -345,17 +372,6 @@ static bool pt_preflight(Error **errp)
     return true;
 }
 
-static void pt_event_close(void)
-{
-    if (pt.fd < 0) {
-        return;
-    }
-    munmap(pt.aux, pt.aux_size);
-    munmap(pt.base, pt.base_size);
-    close(pt.fd);
-    pt.fd = -1;
-}
-
 /*
  * Hardware IP ranges only reduce trace volume: libxdc applies all four
  * ranges in software, so a range the PMU cannot take is left to it. The
@@ -419,9 +435,7 @@ static void pt_event_open(CPUState *cpu)
     /* cpu -1: the event follows the vCPU thread across host CPUs. */
     pt.fd = pt_perf_event_open(&attr, cpu->thread_id);
     if (pt.fd < 0) {
-        error_setg_errno(&error_fatal, errno,
-                         "nyx: perf_event_open(intel_pt, cr3 filter 0x%"
-                         PRIx64 ")", (uint64_t)attr.config1);
+        pt_fatal(errno, "perf_event_open(intel_pt)");
     }
 
     /*
@@ -432,14 +446,15 @@ static void pt_event_open(CPUState *cpu)
     if (fcntl(pt.fd, F_SETOWN_EX, &owner) < 0 ||
         fcntl(pt.fd, F_SETSIG, SIG_IPI) < 0 ||
         fcntl(pt.fd, F_SETFL, O_RDWR | O_ASYNC) < 0) {
-        error_setg_errno(&error_fatal, errno, "nyx: perf event signal setup");
+        pt_fatal(errno, "perf event signal setup");
     }
 
     pt.base_size = (1 + PT_DATA_PAGES) * page_size;
     pt.base = mmap(NULL, pt.base_size, PROT_READ | PROT_WRITE, MAP_SHARED,
                    pt.fd, 0);
     if (pt.base == MAP_FAILED) {
-        error_setg_errno(&error_fatal, errno, "nyx: mmap of the perf event");
+        pt.base = NULL;
+        pt_fatal(errno, "mmap of the perf event");
     }
     pt.base->aux_offset = pt.base_size;
     pt.base->aux_size = pt.aux_size;
@@ -450,7 +465,8 @@ static void pt_event_open(CPUState *cpu)
     pt.aux = mmap(NULL, pt.aux_size, PROT_READ | PROT_WRITE, MAP_SHARED,
                   pt.fd, pt.base_size);
     if (pt.aux == MAP_FAILED) {
-        error_setg_errno(&error_fatal, errno, "nyx: mmap of the PT AUX area");
+        pt.aux = NULL;
+        pt_fatal(errno, "mmap of the PT AUX area");
     }
 
     if (!pt.staging) {
@@ -544,7 +560,7 @@ static void pt_drain(CPUState *cpu)
     pt.res.trace_size += len;
     if (pt.dump_fd >= 0 &&
         qemu_write_full(pt.dump_fd, pt.staging, len) != len) {
-        error_setg_errno(&error_fatal, errno, "nyx: write to the PT dump");
+        pt_fatal(errno, "write to the PT dump");
     }
 
     pt.cpu = cpu;
@@ -659,8 +675,10 @@ void nyx_pt_set_cr3(CPUState *cpu, uint64_t cr3)
      * with lower bits set would never match.
      */
     if (cr3 & 0x1f) {
-        error_setg(&error_fatal, "nyx: PT CR3 filter 0x%" PRIx64 " has bits "
-                   "4:0 set", cr3);
+        g_autofree char *msg = g_strdup_printf("PT CR3 filter 0x%" PRIx64
+                                               " has bits 4:0 set", cr3);
+
+        pt_fatal(0, msg);
     }
     if (cr3 == pt.cr3) {
         return;
@@ -685,7 +703,7 @@ void nyx_pt_start_session(CPUState *cpu)
     pt.decoder = libxdc_init(pt.ip_filter, pc_fetch, NULL, pt.bitmap,
                              pt.bitmap_size);
     if (!pt.decoder || pt.decoder == (void *)-1) {
-        error_setg(&error_fatal, "nyx: libxdc_init() failed");
+        pt_fatal(0, "libxdc_init() failed");
     }
     libxdc_enable_nr_filter(pt.decoder, true);
     if (!pt.cr3_hw) {
@@ -703,13 +721,13 @@ void nyx_pt_start(CPUState *cpu)
     }
     /* Only a stopped event has published all of its data. */
     if (pt.enabled && ioctl(pt.fd, PERF_EVENT_IOC_DISABLE, 0) < 0) {
-        error_setg_errno(&error_fatal, errno, "nyx: PERF_EVENT_IOC_DISABLE");
+        pt_fatal(errno, "PERF_EVENT_IOC_DISABLE");
     }
 
     memset(pt.bitmap, 0, pt.bitmap_size);
     pt.res = (NyxPtResult){ 0 };
     if (pt.dump_fd >= 0 && ftruncate(pt.dump_fd, 0) < 0) {
-        error_setg_errno(&error_fatal, errno, "nyx: truncate the PT dump");
+        pt_fatal(errno, "truncate the PT dump");
     }
 
     /*
@@ -722,7 +740,7 @@ void nyx_pt_start(CPUState *cpu)
                           qatomic_load_acquire(&pt.base->data_head));
 
     if (ioctl(pt.fd, PERF_EVENT_IOC_ENABLE, 0) < 0) {
-        error_setg_errno(&error_fatal, errno, "nyx: PERF_EVENT_IOC_ENABLE");
+        pt_fatal(errno, "PERF_EVENT_IOC_ENABLE");
     }
     pt.enabled = true;
 }
@@ -734,7 +752,7 @@ void nyx_pt_stop(CPUState *cpu, NyxPtResult *res)
         return;
     }
     if (ioctl(pt.fd, PERF_EVENT_IOC_DISABLE, 0) < 0) {
-        error_setg_errno(&error_fatal, errno, "nyx: PERF_EVENT_IOC_DISABLE");
+        pt_fatal(errno, "PERF_EVENT_IOC_DISABLE");
     }
     pt.enabled = false;
     pt_drain(cpu);
