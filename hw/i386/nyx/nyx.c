@@ -137,6 +137,7 @@ struct NyxState {
     uint32_t input_buffer_size;
     char *ip_filter[NYX_IP_FILTERS][2];
     bool dump_pt_trace;
+    bool edge_cb_trace;
     char *pt_cr3_filter_mode;
 
     NyxPtConfig pt;
@@ -213,13 +214,18 @@ static void nyx_config_rescan(NyxState *s)
     if (!c->changed) {
         return;
     }
-    if (c->redqueen_mode || c->trace_mode || c->page_dump_mode ||
+    /* trace_mode asks for what dump_pt_trace and edge_cb_trace provide. */
+    if (c->redqueen_mode || c->page_dump_mode ||
+        (c->trace_mode && !s->dump_pt_trace && !s->edge_cb_trace) ||
         c->protect_payload_buffer || c->discard_tmp_snapshot) {
         nyx_abort(s, "unsupported frontend request (redqueen_mode=%u "
                   "trace_mode=%u page_dump_mode=%u protect_payload_buffer=%u "
                   "discard_tmp_snapshot=%u)", c->redqueen_mode, c->trace_mode,
                   c->page_dump_mode, c->protect_payload_buffer,
                   c->discard_tmp_snapshot);
+    }
+    if (s->edge_cb_trace) {
+        nyx_pt_set_edge_trace(c->trace_mode);
     }
     s->timeout_us = c->timeout_sec * 1000000LL + c->timeout_usec;
     s->reload_mode = c->reload_mode;
@@ -1058,6 +1064,12 @@ static void nyx_realize(DeviceState *dev, Error **errp)
     s->pt.bitmap_size = s->bitmap_size;
     s->pt.cr3_filter_mode = mode;
     s->pt.dump_pt_trace = s->dump_pt_trace;
+    if (s->edge_cb_trace) {
+        /* The file QEMU-Nyx writes; the frontend creates the directory. */
+        s->pt.edge_trace_path = g_strdup_printf(
+            "%s/redqueen_workdir_%u/pt_trace_results.txt", s->workdir,
+            s->worker_id);
+    }
     if (!nyx_pt_init(&s->pt, errp)) {
         return;
     }
@@ -1100,6 +1112,7 @@ static const Property nyx_properties[] = {
     DEFINE_PROP_STRING("ip3_a", NyxState, ip_filter[3][0]),
     DEFINE_PROP_STRING("ip3_b", NyxState, ip_filter[3][1]),
     DEFINE_PROP_BOOL("dump_pt_trace", NyxState, dump_pt_trace, false),
+    DEFINE_PROP_BOOL("edge_cb_trace", NyxState, edge_cb_trace, false),
     DEFINE_PROP_STRING("pt_cr3_filter_mode", NyxState, pt_cr3_filter_mode),
 };
 

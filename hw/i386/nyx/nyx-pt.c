@@ -75,6 +75,9 @@ static struct {
     uint8_t *bitmap;
     uint32_t bitmap_size;
     int dump_fd;
+    const char *edge_path;
+    GHashTable *edges;  /* PtEdge -> count, for one execution */
+    bool edge_trace;
 
     uint32_t pmu_type;
     unsigned num_address_ranges;
@@ -600,6 +603,52 @@ static void pt_wakeup(void *opaque)
     async_run_on_cpu(opaque, pt_drain_work, RUN_ON_CPU_NULL);
 }
 
+typedef struct PtEdge {
+    uint64_t from, to;
+} PtEdge;
+
+static guint pt_edge_hash(gconstpointer key)
+{
+    const PtEdge *e = key;
+
+    return g_int64_hash(&e->from) ^ (g_int64_hash(&e->to) * 31);
+}
+
+static gboolean pt_edge_equal(gconstpointer a, gconstpointer b)
+{
+    return !memcmp(a, b, sizeof(PtEdge));
+}
+
+static void pt_edge(void *opaque, disassembler_mode_t mode, uint64_t from,
+                    uint64_t to)
+{
+    PtEdge e = { from, to };
+    size_t count = GPOINTER_TO_SIZE(g_hash_table_lookup(pt.edges, &e));
+
+    /* An existing key is kept and the new copy freed. */
+    g_hash_table_insert(pt.edges, g_memdup2(&e, sizeof(e)),
+                        GSIZE_TO_POINTER(count + 1));
+}
+
+/* The file format of QEMU-Nyx's edge_cb_trace, in no particular order. */
+static void pt_edges_write(void)
+{
+    g_autoptr(GString) out = g_string_new(NULL);
+    GHashTableIter it;
+    gpointer key, count;
+
+    g_hash_table_iter_init(&it, pt.edges);
+    while (g_hash_table_iter_next(&it, &key, &count)) {
+        const PtEdge *e = key;
+
+        g_string_append_printf(out, "%" PRIx64 ",%" PRIx64 ",%zx\n", e->from,
+                               e->to, GPOINTER_TO_SIZE(count));
+    }
+    if (!g_file_set_contents(pt.edge_path, out->str, out->len, NULL)) {
+        pt_fatal(errno, "write of the edge trace");
+    }
+}
+
 static void pt_count_bb(void *opaque, disassembler_mode_t mode,
                         uint64_t start, uint64_t end)
 {
@@ -644,6 +693,11 @@ bool nyx_pt_init(const NyxPtConfig *cfg, Error **errp)
     }
     pt.bitmap = cfg->bitmap;
     pt.bitmap_size = cfg->bitmap_size;
+    pt.edge_path = cfg->edge_trace_path;
+    if (pt.edge_path) {
+        pt.edges = g_hash_table_new_full(pt_edge_hash, pt_edge_equal, g_free,
+                                         NULL);
+    }
 
     qemu_add_exit_notifier(&pt_exit_notifier);
     return true;
@@ -671,6 +725,19 @@ void nyx_pt_set_cr3(CPUState *cpu, uint64_t cr3)
     }
 }
 
+void nyx_pt_set_edge_trace(bool on)
+{
+    g_assert(pt.edge_path);
+    pt.edge_trace = on;
+    if (pt.decoder) {
+        if (on) {
+            libxdc_enable_tracing(pt.decoder);
+        } else {
+            libxdc_disable_tracing(pt.decoder);
+        }
+    }
+}
+
 void nyx_pt_start_session(CPUState *cpu)
 {
     g_assert(!pt.decoder && !pt.enabled);
@@ -689,6 +756,10 @@ void nyx_pt_start_session(CPUState *cpu)
         libxdc_enable_cr3_filter(pt.decoder, pt.cr3 != 0, pt.cr3);
     }
     libxdc_register_bb_callback(pt.decoder, pt_count_bb, NULL);
+    if (pt.edge_path) {
+        libxdc_register_edge_callback(pt.decoder, pt_edge, NULL);
+        nyx_pt_set_edge_trace(pt.edge_trace);
+    }
 }
 
 void nyx_pt_start(void)
@@ -702,6 +773,9 @@ void nyx_pt_start(void)
 
     memset(pt.bitmap, 0, pt.bitmap_size);
     pt.res = (NyxPtResult){ 0 };
+    if (pt.edges) {
+        g_hash_table_remove_all(pt.edges);
+    }
     if (pt.dump_fd >= 0 && ftruncate(pt.dump_fd, 0) < 0) {
         pt_fatal(errno, "truncate the PT dump");
     }
@@ -732,5 +806,8 @@ void nyx_pt_stop(CPUState *cpu, NyxPtResult *res)
     }
     pt.enabled = false;
     pt_drain(cpu);
+    if (pt.edge_trace) {
+        pt_edges_write();
+    }
     *res = pt.res;
 }

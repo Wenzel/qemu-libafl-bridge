@@ -47,6 +47,8 @@ typedef struct NyxPtConfig {
     uint32_t bitmap_size;
     const char *cr3_filter_mode; /* "hw", "sw", or NULL to probe the kernel */
     bool dump_pt_trace;          /* raw PT to <workdir>/pt_trace_dump_<id> */
+    /* edges of an execution as "from,to,count" lines, see nyx_pt_set_edge_trace() */
+    const char *edge_trace_path;
 } NyxPtConfig;
 
 typedef struct NyxPtResult {
@@ -72,6 +74,13 @@ void nyx_pt_set_ip_filter(unsigned n, uint64_t start, uint64_t end);
  * selected at init. Never called while tracing is on.
  */
 void nyx_pt_set_cr3(CPUState *cpu, uint64_t cr3);
+
+/*
+ * Diagnostic mode, needs edge_trace_path: while on, the decoder reports the
+ * addresses of every edge instead of filling the bitmap, and nyx_pt_stop()
+ * writes them to the file.
+ */
+void nyx_pt_set_edge_trace(bool on);
 
 /* Apply the IP filters and create the decoder. Called once, before the
  * first nyx_pt_start(). */
