@@ -501,6 +501,11 @@ static bool nyx_next_payload(NyxState *s, CPUState *cpu)
     if (!s->payload_vaddr) {
         nyx_abort(s, "GET_PAYLOAD was not called");
     }
+    /* libxdc refuses to start without one. */
+    if (!memchr(s->ip_filter_set, true, sizeof(s->ip_filter_set))) {
+        nyx_abort(s, "no PT IP range: use RANGE_SUBMIT or the ipN_a/ipN_b "
+                  "properties");
+    }
     nyx_pt_start_session(cpu);
     nyx_request(s, NYX_REQ_SNAPSHOT);
     return false;
