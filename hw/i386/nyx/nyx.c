@@ -343,14 +343,17 @@ static void nyx_start_clock(NyxState *s)
     }
 }
 
-/* Stop the clock and tracing, fill the result the next sync reports. */
+/*
+ * Stop tracing, fill the result the next sync reports. The timeout stays
+ * armed: without a reload the guest runs on to NEXT_PAYLOAD and may hang on
+ * the way.
+ */
 static void nyx_end_exec(NyxState *s, CPUState *cpu, uint8_t code)
 {
     NyxAuxResult *r = &s->aux->result;
     int64_t runtime = qemu_clock_get_us(QEMU_CLOCK_REALTIME) - s->exec_start_us;
     NyxPtResult pt;
 
-    timer_del(s->timer);
     nyx_pt_stop(cpu, &pt);
     s->in_exec = false;
 
