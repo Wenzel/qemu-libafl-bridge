@@ -146,6 +146,7 @@ struct NyxState {
     GHashTable *shared_files; /* sharedir file name -> FILE *, open for chunked reads */
     QEMUBH *bh;
     QEMUTimer *timer;         /* execution timeout */
+    Notifier suspend_notifier;
 
     bool ip_filter_set[NYX_IP_FILTERS];
     bool init_state;          /* until the agent's first RELEASE */
@@ -385,6 +386,7 @@ static void nyx_guest_stop(NyxState *s, CPUState *cpu)
     const char *reason =
         runstate_check(RUN_STATE_GUEST_PANICKED) ? "GUEST PANIC\n" :
         runstate_check(RUN_STATE_INTERNAL_ERROR) ? "KVM INTERNAL ERROR\n" :
+        runstate_check(RUN_STATE_SUSPENDED) ? "GUEST SUSPEND\n" :
         "GUEST RESET OR SHUTDOWN\n";
 
     if (!s->fuzzing) {
@@ -415,6 +417,14 @@ static void nyx_bh(void *opaque)
         nyx_end_exec(s, cpu, NYX_RC_TIMEOUT);
     } else if (request == NYX_REQ_GUEST_STOP) {
         nyx_guest_stop(s, cpu);
+    }
+    if (runstate_check(RUN_STATE_SUSPENDED)) {
+        /*
+         * A suspend only pauses the vCPUs. Stop the VM properly for the
+         * restore, and keep vm_start() from going back to the suspend.
+         */
+        vm_stop(RUN_STATE_PAUSED);
+        vm_set_suspended(false);
     }
     nyx_sync(s);
 
@@ -459,13 +469,34 @@ static void nyx_vm_state_change(void *opaque, bool running, RunState state)
     qemu_bh_schedule(s->bh);
 }
 
+/* Main thread, vCPUs paused; the run state changes once this returns. */
+static void nyx_suspend(Notifier *notifier, void *data)
+{
+    NyxState *s = container_of(notifier, NyxState, suspend_notifier);
+
+    if (s->request == NYX_REQ_NONE) {
+        s->request = NYX_REQ_GUEST_STOP;
+    }
+    qemu_bh_schedule(s->bh);
+}
+
 static void nyx_timeout(void *opaque)
 {
     NyxState *s = opaque;
 
-    /* Too late if the guest already asked for the end of this execution. */
-    if (s->request == NYX_REQ_NONE && runstate_is_running()) {
+    /* Too late if the end of this execution is already being served. */
+    if (s->request != NYX_REQ_NONE) {
+        return;
+    }
+    if (runstate_is_running()) {
         nyx_request(s, NYX_REQ_TIMEOUT);
+    } else {
+        /*
+         * Stopped by something the device does not handle (monitor, debugger,
+         * I/O error): the frontend waits for a result all the same.
+         */
+        s->request = NYX_REQ_TIMEOUT;
+        qemu_bh_schedule(s->bh);
     }
 }
 
@@ -1029,6 +1060,8 @@ static void nyx_realize(DeviceState *dev, Error **errp)
     s->bh = qemu_bh_new(nyx_bh, s);
     s->timer = timer_new_us(QEMU_CLOCK_REALTIME, nyx_timeout, s);
     qemu_add_vm_change_state_handler(nyx_vm_state_change, s);
+    s->suspend_notifier.notify = nyx_suspend;
+    qemu_register_suspend_notifier(&s->suspend_notifier);
     /* Guest shutdown, reset (with -no-reboot) and panic end as a VM stop. */
     shutdown_action = SHUTDOWN_ACTION_PAUSE;
     panic_action = PANIC_ACTION_PAUSE;
