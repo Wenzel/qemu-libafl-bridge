@@ -157,6 +157,7 @@ struct NyxState {
     bool fast_acquire;        /* root snapshot taken inside USER_FAST_ACQUIRE */
     uint64_t fast_acquire_arg;
     NyxRequest request;
+    bool stale_shutdown;      /* a shutdown request was pending at vm_start() */
     uint64_t payload_vaddr;   /* from GET_PAYLOAD; 0 until then */
     uint64_t parent_cr3;      /* address space that called GET_PAYLOAD */
     bool reload_mode;         /* restore the root snapshot after every RELEASE */
@@ -400,18 +401,12 @@ static void nyx_guest_stop(NyxState *s, CPUState *cpu)
     nyx_end_exec(s, cpu, NYX_RC_CRASH);
 }
 
-/* Main thread, VM stopped. */
-static void nyx_bh(void *opaque)
+/* Report what stopped the VM, then set up the next execution. */
+static void nyx_next_exec(NyxState *s, NyxRequest request)
 {
-    NyxState *s = opaque;
     NyxAuxResult *r = &s->aux->result;
     CPUState *cpu = first_cpu;
-    NyxRequest request = s->request;
 
-    s->request = NYX_REQ_NONE;
-    if (request == NYX_REQ_NONE) {
-        return;
-    }
     if (request == NYX_REQ_SNAPSHOT) {
         nyx_snapshot_create();
         s->fuzzing = true;
@@ -447,11 +442,33 @@ static void nyx_bh(void *opaque)
         nyx_acquire(s, cpu);
     }
     nyx_start_clock(s);
+}
 
+/* Main thread, VM stopped. */
+static void nyx_bh(void *opaque)
+{
+    NyxState *s = opaque;
+    NyxRequest request = s->request;
+
+    s->request = NYX_REQ_NONE;
+    if (request == NYX_REQ_NONE) {
+        return;
+    }
+    /*
+     * A guest asking for a shutdown in a loop gets one more request in
+     * while the main loop stops the VM for the first. That one stops the VM
+     * again right after vm_start(), which is not the new execution's doing:
+     * it just carries on.
+     */
+    if (request != NYX_REQ_GUEST_STOP || !s->stale_shutdown ||
+        !runstate_check(RUN_STATE_SHUTDOWN)) {
+        nyx_next_exec(s, request);
+    }
     if (runstate_needs_reset()) {
         /* There is no transition from these states to running. */
         runstate_set(RUN_STATE_PAUSED);
     }
+    s->stale_shutdown = qemu_shutdown_requested_get() != SHUTDOWN_CAUSE_NONE;
     vm_start();
 }
 
