@@ -137,7 +137,6 @@ struct NyxState {
     uint32_t input_buffer_size;
     char *ip_filter[NYX_IP_FILTERS][2];
     bool dump_pt_trace;
-    char *pt_backend;
     char *pt_cr3_filter_mode;
 
     NyxPtConfig pt;
@@ -305,10 +304,10 @@ static void nyx_request(NyxState *s, NyxRequest request)
     vm_stop(RUN_STATE_PAUSED);
 }
 
-static void nyx_acquire(NyxState *s, CPUState *cpu)
+static void nyx_acquire(NyxState *s)
 {
     if (s->fuzzing) {
-        nyx_pt_start(cpu);
+        nyx_pt_start();
         s->in_exec = true;
     }
 }
@@ -439,7 +438,7 @@ static void nyx_next_exec(NyxState *s, NyxRequest request)
     if (s->fast_acquire) {
         /* The guest resumes after USER_FAST_ACQUIRE: do its second half. */
         nyx_submit_cr3(s, cpu, s->fast_acquire_arg);
-        nyx_acquire(s, cpu);
+        nyx_acquire(s);
     }
     nyx_start_clock(s);
 }
@@ -775,7 +774,7 @@ static void nyx_hypercall(NyxState *s, CPUState *cpu, uint64_t id, uint64_t arg)
 
     switch (id) {
     case NYX_HC_ACQUIRE:
-        nyx_acquire(s, cpu);
+        nyx_acquire(s);
         break;
     case NYX_HC_GET_PAYLOAD:
         nyx_pre_fuzz_only(s, "GET_PAYLOAD");
@@ -815,7 +814,7 @@ static void nyx_hypercall(NyxState *s, CPUState *cpu, uint64_t id, uint64_t arg)
     case NYX_HC_USER_FAST_ACQUIRE:
         if (nyx_next_payload(s, cpu)) {
             nyx_submit_cr3(s, cpu, arg);
-            nyx_acquire(s, cpu);
+            nyx_acquire(s);
         } else if (s->request == NYX_REQ_SNAPSHOT) {
             /* After the snapshot and every restore, nyx_bh() does that. */
             s->fast_acquire = true;
@@ -904,18 +903,6 @@ static const MemoryRegionOps nyx_io_ops = {
 
 /* Device setup */
 
-static bool nyx_workdir_has(NyxState *s, const char *name, GFileTest test,
-                            Error **errp)
-{
-    g_autofree char *path = g_build_filename(s->workdir, name, NULL);
-
-    if (!g_file_test(path, test)) {
-        error_setg(errp, "%s does not exist", path);
-        return false;
-    }
-    return true;
-}
-
 /* Map @size bytes of <workdir>/<name>_<worker_id>, shared with the frontend. */
 static void *nyx_map_shm(NyxState *s, const char *name, size_t size,
                          bool create, Error **errp)
@@ -940,20 +927,9 @@ static void *nyx_map_shm(NyxState *s, const char *name, size_t size,
 
 static bool nyx_workdir_setup(NyxState *s, Error **errp)
 {
-    g_autofree char *interface = g_strdup_printf("interface_%u", s->worker_id);
-    g_autofree char *redqueen = g_strdup_printf("redqueen_workdir_%u",
-                                                s->worker_id);
     g_autofree char *dump = g_build_filename(s->workdir, "dump", NULL);
 
-    if (!nyx_workdir_has(s, "", G_FILE_TEST_IS_DIR, errp) ||
-        !nyx_workdir_has(s, interface, G_FILE_TEST_EXISTS, errp) ||
-        !nyx_workdir_has(s, "page_cache.lock", G_FILE_TEST_EXISTS, errp) ||
-        !nyx_workdir_has(s, "page_cache.addr", G_FILE_TEST_EXISTS, errp) ||
-        !nyx_workdir_has(s, "page_cache.dump", G_FILE_TEST_EXISTS, errp) ||
-        !nyx_workdir_has(s, redqueen, G_FILE_TEST_IS_DIR, errp)) {
-        return false;
-    }
-    if (g_mkdir_with_parents(dump, 0755)) {
+    if (mkdir(dump, 0755) < 0 && errno != EEXIST) {
         error_setg_errno(errp, errno, "cannot create %s", dump);
         return false;
     }
@@ -964,10 +940,6 @@ static bool nyx_workdir_setup(NyxState *s, Error **errp)
     }
     s->pt.bitmap = nyx_map_shm(s, "bitmap", s->bitmap_size, false, errp);
     if (!s->pt.bitmap) {
-        return false;
-    }
-    /* Unused here, but the frontend insists on its size. */
-    if (!nyx_map_shm(s, "ijon", NYX_IJON_SIZE, false, errp)) {
         return false;
     }
     s->aux = nyx_map_shm(s, "aux_buffer", sizeof(*s->aux), true, errp);
@@ -1004,11 +976,6 @@ static void nyx_realize(DeviceState *dev, Error **errp)
     }
     if (!s->input_buffer_size || s->input_buffer_size % NYX_PAGE_SIZE) {
         error_setg(errp, "input_buffer_size must be a multiple of 4096");
-        return;
-    }
-    if (s->pt_backend && strcmp(s->pt_backend, "perf")) {
-        error_setg(errp, "pt_backend '%s' is not supported, only 'perf' is",
-                   s->pt_backend);
         return;
     }
     if (mode && strcmp(mode, "hw") && strcmp(mode, "sw")) {
@@ -1109,7 +1076,6 @@ static const Property nyx_properties[] = {
     DEFINE_PROP_STRING("ip3_a", NyxState, ip_filter[3][0]),
     DEFINE_PROP_STRING("ip3_b", NyxState, ip_filter[3][1]),
     DEFINE_PROP_BOOL("dump_pt_trace", NyxState, dump_pt_trace, false),
-    DEFINE_PROP_STRING("pt_backend", NyxState, pt_backend),
     DEFINE_PROP_STRING("pt_cr3_filter_mode", NyxState, pt_cr3_filter_mode),
 };
 

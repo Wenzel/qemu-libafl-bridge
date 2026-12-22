@@ -60,12 +60,16 @@ typedef struct NyxPtResult {
 /* Host preflight, CR3 filter mode selection, run-loop hooks, page cache. */
 bool nyx_pt_init(const NyxPtConfig *cfg, Error **errp);
 
-/* Trace only [start, end). n < 4. Only before nyx_pt_start_session(). */
+/*
+ * Trace only [start, end), start < end. n < 4. Only before
+ * nyx_pt_start_session().
+ */
 void nyx_pt_set_ip_filter(unsigned n, uint64_t start, uint64_t end);
 
 /*
- * Trace only this address space; 0 traces all of them. Hardware filter or
- * libxdc filter, as selected at init. Never called while tracing is on.
+ * Trace only the address space with this page-aligned CR3 (PT compares it
+ * from bit 5 up); 0 traces all of them. Hardware filter or libxdc filter, as
+ * selected at init. Never called while tracing is on.
  */
 void nyx_pt_set_cr3(CPUState *cpu, uint64_t cr3);
 
@@ -74,7 +78,7 @@ void nyx_pt_set_cr3(CPUState *cpu, uint64_t cr3);
 void nyx_pt_start_session(CPUState *cpu);
 
 /* Zero the bitmap, drop stale trace data, start tracing. */
-void nyx_pt_start(CPUState *cpu);
+void nyx_pt_start(void);
 
 /*
  * Stop tracing and decode what is left into the bitmap. A call while tracing

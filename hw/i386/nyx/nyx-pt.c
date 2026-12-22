@@ -334,7 +334,6 @@ static bool pt_probe_cr3_filter(void)
 static bool pt_preflight(Error **errp)
 {
     uint64_t val;
-    int fd;
 
     if (libxdc_get_release_version() != 2) {
         error_setg(errp, "nyx: libxdc release %u, need 2",
@@ -361,23 +360,6 @@ static bool pt_preflight(Error **errp)
                    "host-guest mode the guest trace never reaches a host "
                    "perf event. Reload kvm_intel with pt_mode=0", val);
         return false;
-    }
-    /*
-     * IA32_VMX_MISC bit 14, "tracing post VMXON". Without it the CPU pauses
-     * PT in VMX operation. Checked only if the msr device is readable: it
-     * is a property of the CPU model and every part with PT in VMX has it.
-     */
-    fd = open("/dev/cpu/0/msr", O_RDONLY);
-    if (fd >= 0) {
-        bool ok = pread(fd, &val, sizeof(val), 0x485) != sizeof(val) ||
-                  (val & (1ULL << 14));
-
-        close(fd);
-        if (!ok) {
-            error_setg(errp, "nyx: IA32_VMX_MISC bit 14 is clear: this CPU "
-                       "pauses Intel PT in VMX operation");
-            return false;
-        }
     }
 
     if (pt_read_u64(PT_PMU_DIR "caps/num_address_ranges", &val)) {
@@ -641,10 +623,6 @@ bool nyx_pt_init(const NyxPtConfig *cfg, Error **errp)
             return false;
         }
         pt.cr3_hw = true;
-    } else if (strcmp(cfg->cr3_filter_mode, "sw")) {
-        error_setg(errp, "nyx: CR3 filter mode '%s' is neither 'hw' nor 'sw'",
-                   cfg->cr3_filter_mode);
-        return false;
     }
     info_report("nyx: Intel PT through perf, CR3 filter mode %s",
                 pt.cr3_hw ? "hw" : "sw");
@@ -673,11 +651,6 @@ bool nyx_pt_init(const NyxPtConfig *cfg, Error **errp)
 void nyx_pt_set_ip_filter(unsigned n, uint64_t start, uint64_t end)
 {
     g_assert(n < 4 && !pt.decoder);
-    if (start >= end) {
-        warn_report("nyx: ignoring empty PT IP range %u: 0x%" PRIx64 "-0x%"
-                    PRIx64, n, start, end);
-        return;
-    }
     pt.ip_filter[n][0] = start;
     pt.ip_filter[n][1] = end;
 }
@@ -685,16 +658,6 @@ void nyx_pt_set_ip_filter(unsigned n, uint64_t start, uint64_t end)
 void nyx_pt_set_cr3(CPUState *cpu, uint64_t cr3)
 {
     g_assert(!pt.enabled);
-    /*
-     * IA32_RTIT_CR3_MATCH and PIP packets carry CR3 from bit 5 up; a value
-     * with lower bits set would never match.
-     */
-    if (cr3 & 0x1f) {
-        g_autofree char *msg = g_strdup_printf("PT CR3 filter 0x%" PRIx64
-                                               " has bits 4:0 set", cr3);
-
-        pt_fatal(0, msg);
-    }
     if (cr3 == pt.cr3) {
         return;
     }
@@ -727,13 +690,10 @@ void nyx_pt_start_session(CPUState *cpu)
     libxdc_register_bb_callback(pt.decoder, pt_count_bb, NULL);
 }
 
-void nyx_pt_start(CPUState *cpu)
+void nyx_pt_start(void)
 {
     g_assert(pt.decoder);
 
-    if (pt.fd < 0) {
-        pt_event_open(cpu);
-    }
     /* Only a stopped event has published all of its data. */
     if (pt.enabled && ioctl(pt.fd, PERF_EVENT_IOC_DISABLE, 0) < 0) {
         pt_fatal(errno, "PERF_EVENT_IOC_DISABLE");
