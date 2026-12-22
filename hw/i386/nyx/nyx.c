@@ -407,6 +407,7 @@ static void nyx_next_exec(NyxState *s, NyxRequest request)
     CPUState *cpu = first_cpu;
 
     if (request == NYX_REQ_SNAPSHOT) {
+        nyx_pt_start_session(cpu);
         nyx_snapshot_create();
         s->fuzzing = true;
         r->state = NYX_STATE_FUZZING;
@@ -528,6 +529,28 @@ static void nyx_pre_fuzz_only(NyxState *s, const char *name)
     }
 }
 
+/*
+ * Every execution starts with the guest clocks of the root snapshot, so the
+ * guest's periodic timer interrupt comes at the same point of each of them:
+ * inside the traced part or not, as the snapshot happened to fall between
+ * two ticks. Stop for the snapshot when the pending timer is due: it then
+ * fires as the guest resumes, and the next one a whole period later.
+ */
+static void nyx_wait_for_guest_timer(CPUState *cpu)
+{
+    CPUX86State *env = cpu_env(cpu);
+    uint64_t ticks = env->tsc_deadline - env->tsc;
+
+    /*
+     * shortcut: only a LAPIC timer in TSC deadline mode, due within 10 ms
+     * (a tick at HZ >= 100), is waited for; any other guest timer keeps its
+     * chance phase.
+     */
+    if (env->tsc_khz > 0 && ticks < 10 * env->tsc_khz) {
+        g_usleep(ticks * 1000 / env->tsc_khz);
+    }
+}
+
 /* Returns true if the guest goes straight on to the next execution. */
 static bool nyx_next_payload(NyxState *s, CPUState *cpu)
 {
@@ -555,7 +578,8 @@ static bool nyx_next_payload(NyxState *s, CPUState *cpu)
         nyx_abort(s, "no PT IP range: use RANGE_SUBMIT or the ipN_a/ipN_b "
                   "properties");
     }
-    nyx_pt_start_session(cpu);
+    /* Nothing slow from here to the stop: the PT session starts after it. */
+    nyx_wait_for_guest_timer(cpu);
     nyx_request(s, NYX_REQ_SNAPSHOT);
     return false;
 }
