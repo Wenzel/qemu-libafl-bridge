@@ -1082,7 +1082,8 @@ static void nyx_realize(DeviceState *dev, Error **errp)
     qemu_add_vm_change_state_handler(nyx_vm_state_change, s);
     s->suspend_notifier.notify = nyx_suspend;
     qemu_register_suspend_notifier(&s->suspend_notifier);
-    /* Guest shutdown, reset (with -no-reboot) and panic end as a VM stop. */
+    /* Guest reset, shutdown and panic end as a VM stop. */
+    reboot_action = REBOOT_ACTION_SHUTDOWN;
     shutdown_action = SHUTDOWN_ACTION_PAUSE;
     panic_action = PANIC_ACTION_PAUSE;
 
