@@ -167,3 +167,8 @@ config XEN_EMU
     bool
     default y
     depends on KVM && I386
+
+config NYX
+    bool
+    default y
+    depends on PC && KVM
