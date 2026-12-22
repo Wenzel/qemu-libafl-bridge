@@ -36,6 +36,7 @@
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "system/hw_accel.h"
+#include "system/system.h"
 #include "libafl/hooks/cpu_run.h"
 #include "target/i386/cpu.h"
 #include "nyx.h"
@@ -117,10 +118,19 @@ static void pt_event_close(void)
     pt.enabled = false;
 }
 
-/* Fatal errors do not leave an enabled or mapped PT event to exit(). */
-static void pt_fatal(int err, const char *what)
+/*
+ * No exit path leaves an enabled, mapped PT event to the kernel's process
+ * teardown.
+ */
+static void pt_exit(Notifier *notifier, void *data)
 {
     pt_event_close();
+}
+
+static Notifier pt_exit_notifier = { .notify = pt_exit };
+
+static void pt_fatal(int err, const char *what)
+{
     error_setg_errno(&error_fatal, err, "nyx: %s", what);
 }
 
@@ -656,6 +666,7 @@ bool nyx_pt_init(const NyxPtConfig *cfg, Error **errp)
     pt.bitmap_size = cfg->bitmap_size;
 
     libafl_hook_cpu_run_add(nyx_pt_pre_run, nyx_pt_post_run, 0);
+    qemu_add_exit_notifier(&pt_exit_notifier);
     return true;
 }
 
