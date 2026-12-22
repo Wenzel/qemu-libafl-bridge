@@ -201,6 +201,10 @@ static bool pc_append(uint64_t page)
     cpu_synchronize_state(pt.cpu);
     cr3 = env->cr[3];
     if (pt.cr3) {
+        /* With paging off the address would be read as a physical one. */
+        if (!(env->cr[0] & CR0_PG_MASK)) {
+            return false;
+        }
         env->cr[3] = pt.cr3;
     }
     ret = cpu_memory_rw_debug(pt.cpu, page, buf, sizeof(buf), false);
