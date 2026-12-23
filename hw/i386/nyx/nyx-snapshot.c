@@ -9,6 +9,7 @@
 #include "qemu/error-report.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
+#include "exec/ramlist.h"
 #include "exec/target_page.h"
 #include "io/channel-buffer.h"
 #include "migration/blocker.h"
@@ -33,6 +34,8 @@ typedef struct NyxRamCopy {
 static GArray *nyx_ram;         /* NyxRamCopy, in ram_list order */
 static uint8_t *nyx_dev_state;  /* qemu_save_device_state() stream */
 static size_t nyx_dev_state_len;
+/* The guest's struct pvclock_wall_clock (version, sec, nsec) at the snapshot */
+static uint8_t nyx_wall_clock[12];
 static Error *nyx_migration_blocker;
 
 static void nyx_device_save(void)
@@ -138,22 +141,31 @@ static void nyx_tsc_rewind(void)
  * Copy the pages dirtied since the last call back from the root copy. The
  * copy goes through the host mapping, which neither QEMU nor KVM logs.
  *
+ * The walk is over the set bits of the global dirty bitmap, as migration's
+ * physical_memory_sync_dirty_bitmap() does it: a DirtyBitmapSnapshot only
+ * answers page by page, which costs more than the copies when few are dirty.
+ *
  * A reset is not logged either where it rewrites the fw_cfg blob ROMs (ACPI
  * tables) in rom_reset(): after one, @roms copies every ROM block back whole.
  */
 static uint32_t nyx_ram_restore(bool roms)
 {
+    DirtyMemoryBlocks *dirty;
     uint32_t pages = 0;
     unsigned i = 0;
     RAMBlock *rb;
 
     RCU_READ_LOCK_GUARD();
 
+    /* The KVM log (bitmap or dirty ring) of every block, in one go. */
+    memory_global_dirty_log_sync(false);
+    dirty = qatomic_rcu_read(&ram_list.dirty_memory[DIRTY_MEMORY_MIGRATION]);
+
     RAMBLOCK_FOREACH(rb) {
         NyxRamCopy *c;
-        DirtyBitmapSnapshot *snap;
         uint8_t *host = qemu_ram_get_host_addr(rb);
-        bool whole = roms && memory_region_is_rom(rb->mr);
+        unsigned long page, end;
+        bool any = false;
 
         if (!qemu_ram_is_migratable(rb)) {
             continue;
@@ -166,17 +178,32 @@ static uint32_t nyx_ram_restore(bool roms)
         }
         i++;
 
-        /* Syncs the KVM log (bitmap or dirty ring) for this block first. */
-        snap = memory_region_snapshot_and_clear_dirty(rb->mr, 0, c->len,
-                                                      DIRTY_MEMORY_MIGRATION);
-        for (ram_addr_t off = 0; off < c->len; off += TARGET_PAGE_SIZE) {
-            if (whole || memory_region_snapshot_get_dirty(rb->mr, snap, off,
-                                                          TARGET_PAGE_SIZE)) {
+        page = rb->offset >> TARGET_PAGE_BITS;
+        end = page + (c->len >> TARGET_PAGE_BITS);
+        while (page < end) {
+            unsigned long *map = dirty->blocks[page / DIRTY_MEMORY_BLOCK_SIZE];
+            unsigned long ofs = page % DIRTY_MEMORY_BLOCK_SIZE;
+            unsigned long last = MIN(ofs + (end - page),
+                                     DIRTY_MEMORY_BLOCK_SIZE);
+
+            for (unsigned long bit = find_next_bit(map, last, ofs);
+                 bit < last; bit = find_next_bit(map, last, bit + 1)) {
+                ram_addr_t off = ((page - ofs + bit) << TARGET_PAGE_BITS) -
+                                 rb->offset;
+
                 memcpy(host + off, c->data + off, TARGET_PAGE_SIZE);
                 pages++;
             }
+            any |= bitmap_test_and_clear_atomic(map, ofs, last - ofs);
+            page += last - ofs;
         }
-        g_free(snap);
+        if (any) {
+            /* KVM logs a page again once its bit is cleared there too. */
+            memory_region_clear_dirty_bitmap(rb->mr, 0, c->len);
+        }
+        if (roms && memory_region_is_rom(rb->mr)) {
+            memcpy(host, c->data, c->len);
+        }
     }
     if (i != nyx_ram->len) {
         error_report("nyx: RAM block removed since the root snapshot");
@@ -231,12 +258,16 @@ void nyx_snapshot_create(void)
                                                       DIRTY_MEMORY_MIGRATION));
     }
 
+    cpu_physical_memory_read(X86_CPU(first_cpu)->env.wall_clock_msr,
+                             nyx_wall_clock, sizeof(nyx_wall_clock));
+
     /* The run that continues from here starts like one after a restore. */
     nyx_tsc_rewind();
 }
 
 uint32_t nyx_snapshot_restore(void)
 {
+    uint64_t wall_clock;
     uint32_t pages;
 
     assert(nyx_ram && !runstate_is_running());
@@ -262,8 +293,15 @@ uint32_t nyx_snapshot_restore(void)
     /* The loaded TSC must take effect before KVM arms timers against it. */
     nyx_tsc_set(1ULL << 62);
     cpu_synchronize_all_post_init();
-    /* Loading MSR_KVM_WALL_CLOCK makes KVM rewrite the guest's wall clock. */
-    pages += nyx_ram_restore(false);
+    /*
+     * Loading MSR_KVM_WALL_CLOCK makes KVM write the current wall clock to
+     * the guest, the one write to RAM after the pages were restored.
+     */
+    wall_clock = X86_CPU(first_cpu)->env.wall_clock_msr;
+    if (wall_clock) {
+        cpu_physical_memory_write(wall_clock, nyx_wall_clock,
+                                  sizeof(nyx_wall_clock));
+    }
     nyx_tsc_rewind();
 
     return pages;
