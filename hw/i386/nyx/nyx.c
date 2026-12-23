@@ -138,6 +138,7 @@ struct NyxState {
     char *ip_filter[NYX_IP_FILTERS][2];
     bool dump_pt_trace;
     bool edge_cb_trace;
+    bool verify_restore;
     char *pt_cr3_filter_mode;
 
     NyxPtConfig pt;
@@ -450,6 +451,14 @@ static void nyx_next_exec(NyxState *s, NyxRequest request)
         nyx_acquire(s);
     }
     nyx_snapshot_resume();
+    if (s->verify_restore) {
+        g_autofree char *diff = nyx_snapshot_verify();
+
+        if (diff) {
+            nyx_abort(s, "verify_restore: device state differs from the "
+                      "snapshot's in section%s", diff);
+        }
+    }
     nyx_start_clock(s);
 }
 
@@ -1124,6 +1133,8 @@ static const Property nyx_properties[] = {
     DEFINE_PROP_STRING("ip3_b", NyxState, ip_filter[3][1]),
     DEFINE_PROP_BOOL("dump_pt_trace", NyxState, dump_pt_trace, false),
     DEFINE_PROP_BOOL("edge_cb_trace", NyxState, edge_cb_trace, false),
+    /* Diagnostic: check after every restore that it left nothing behind. */
+    DEFINE_PROP_BOOL("verify_restore", NyxState, verify_restore, false),
     DEFINE_PROP_STRING("pt_cr3_filter_mode", NyxState, pt_cr3_filter_mode),
 };
 

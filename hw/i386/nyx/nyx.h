@@ -43,6 +43,17 @@ uint32_t nyx_snapshot_restore(void);
 void nyx_snapshot_resume(void);
 
 /*
+ * Diagnostic: save the device state again and compare it with the snapshot's.
+ * Returns NULL if a restore brought everything back, else the device sections
+ * that differ (idstr, offset of the first difference, lengths), to g_free().
+ *
+ * Two devices read the time when they are saved, and differ for that alone:
+ * "mc146818rtc" unless it runs on the VM clock (-rtc clock=vm), "kvmclock"
+ * after an execution that the guest ended by a shutdown, reset or panic.
+ */
+char *nyx_snapshot_verify(void);
+
+/*
  * Intel PT tracing through perf, decoded by libxdc into the coverage bitmap
  * (nyx-pt.c).
  *

@@ -40,14 +40,12 @@ static size_t nyx_dev_state_len;
 static uint8_t nyx_wall_clock[12];
 static Error *nyx_migration_blocker;
 
-static void nyx_device_save(void)
+static uint8_t *nyx_device_save(size_t *len)
 {
     QIOChannelBuffer *bioc = qio_channel_buffer_new(64 * KiB);
     QEMUFile *f = qemu_file_new_output(QIO_CHANNEL(bioc));
+    uint8_t *data;
     int ret;
-
-    /* The "globalstate" section only loads back with a run state stored. */
-    global_state_store();
 
     ret = qemu_save_device_state(f);
     if (ret == 0) {
@@ -58,10 +56,11 @@ static void nyx_device_save(void)
         exit(1);
     }
 
-    nyx_dev_state_len = bioc->usage;
-    nyx_dev_state = g_memdup2(bioc->data, bioc->usage);
+    *len = bioc->usage;
+    data = g_memdup2(bioc->data, bioc->usage);
     qemu_fclose(f);
     object_unref(OBJECT(bioc));
+    return data;
 }
 
 static void nyx_device_load(void)
@@ -203,8 +202,12 @@ void nyx_snapshot_create(void)
                "The Nyx root snapshot owns the migration dirty log");
     migrate_add_blocker(&nyx_migration_blocker, &error_fatal);
 
-    /* Devices first: the RAM copy then includes what their pre_save wrote. */
-    nyx_device_save();
+    /*
+     * The "globalstate" section only loads back with a run state stored.
+     * Devices first: the RAM copy then includes what their pre_save wrote.
+     */
+    global_state_store();
+    nyx_dev_state = nyx_device_save(&nyx_dev_state_len);
 
     /*
      * Migratable blocks are what migration treats as guest-visible RAM (RAM,
@@ -279,6 +282,83 @@ uint32_t nyx_snapshot_restore(void)
     memory_region_transaction_commit();
 
     return pages;
+}
+
+/*
+ * A qemu_save_device_state() stream is sections, then QEMU_VM_EOF. A section
+ * is: type, be32 id, idstr length, idstr, be32 instance and version, data,
+ * QEMU_VM_SECTION_FOOTER, be32 id.
+ */
+static bool nyx_section_start(const uint8_t *p, const uint8_t *end)
+{
+    if (end - p < 6 || *p != QEMU_VM_SECTION_FULL || end - p < 6 + p[5]) {
+        return end - p == 1 && *p == QEMU_VM_EOF;
+    }
+    for (unsigned i = 0; i < p[5]; i++) {
+        if (!g_ascii_isgraph(p[6 + i])) {
+            return false;
+        }
+    }
+    return p[5] > 0;
+}
+
+/*
+ * The end of the section at @sec. It carries no length: it ends with the
+ * footer that another section or the end of the stream follows (the bytes of
+ * a footer alone also occur in data, in "timer" with its id 0 for one). A
+ * wrong guess only costs nyx_snapshot_verify() the names of the sections
+ * behind it.
+ */
+static const uint8_t *nyx_section_end(const uint8_t *sec, const uint8_t *end)
+{
+    const uint8_t footer[] = { QEMU_VM_SECTION_FOOTER, sec[1], sec[2], sec[3],
+                               sec[4] };
+
+    do {
+        sec = memmem(sec + 1, end - (sec + 1), footer, sizeof(footer));
+        if (!sec) {
+            return end;
+        }
+        sec += sizeof(footer);
+    } while (sec < end && !nyx_section_start(sec, end));
+    return sec;
+}
+
+char *nyx_snapshot_verify(void)
+{
+    size_t len;
+    g_autofree uint8_t *now = nyx_device_save(&len);
+    const uint8_t *a = nyx_dev_state + 2 * sizeof(uint32_t);
+    const uint8_t *b = now + 2 * sizeof(uint32_t);
+    const uint8_t *a_end = nyx_dev_state + nyx_dev_state_len;
+    const uint8_t *b_end = now + len;
+    GString *diff = g_string_new(NULL);
+
+    while (a < a_end && b < b_end && *a == QEMU_VM_SECTION_FULL && *a == *b) {
+        const uint8_t *a_next = nyx_section_end(a, a_end);
+        const uint8_t *b_next = nyx_section_end(b, b_end);
+        size_t n = MIN(a_next - a, b_next - b), off = 0;
+
+        while (off < n && a[off] == b[off]) {
+            off++;
+        }
+        if (off < n || a_next - a != b_next - b) {
+            g_string_append_printf(diff, " '%.*s' at byte %zu of %zu (%zu in "
+                                   "the snapshot),", a[5], a + 6, off,
+                                   (size_t)(b_next - b), (size_t)(a_next - a));
+        }
+        a = a_next;
+        b = b_next;
+    }
+    if (a_end - a != b_end - b || memcmp(a, b, a_end - a)) {
+        g_string_append(diff, " the end of the stream,");
+    }
+    if (!diff->len) {
+        g_string_free(diff, true);
+        return NULL;
+    }
+    g_string_truncate(diff, diff->len - 1);
+    return g_string_free(diff, false);
 }
 
 void nyx_snapshot_resume(void)
