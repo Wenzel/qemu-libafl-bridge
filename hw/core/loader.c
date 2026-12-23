@@ -1337,7 +1337,7 @@ int rom_check_and_register_reset(void)
         return -1;
     }
 
-    qemu_register_reset(rom_reset, NULL);
+    qemu_register_reset_nosnapshotload(rom_reset, NULL);
     roms_loaded = 1;
     return 0;
 }

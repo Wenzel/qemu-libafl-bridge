@@ -124,10 +124,11 @@ static void nyx_tsc_unsettle(CPUState *cpu, run_on_cpu_data unused)
  * physical_memory_sync_dirty_bitmap() does it: a DirtyBitmapSnapshot only
  * answers page by page, which costs more than the copies when few are dirty.
  *
- * A reset is not logged either where it rewrites the fw_cfg blob ROMs (ACPI
- * tables) in rom_reset(): after one, @roms copies every ROM block back whole.
+ * The reset before it writes to no RAM block behind the log's back:
+ * rom_reset(), which rewrites the fw_cfg blob ROMs (ACPI tables) through the
+ * host mapping, is not run for RESET_TYPE_SNAPSHOT_LOAD.
  */
-static uint32_t nyx_ram_restore(bool roms)
+static uint32_t nyx_ram_restore(void)
 {
     DirtyMemoryBlocks *dirty;
     uint32_t pages = 0;
@@ -179,9 +180,6 @@ static uint32_t nyx_ram_restore(bool roms)
         if (any) {
             /* KVM logs a page again once its bit is cleared there too. */
             memory_region_clear_dirty_bitmap(rb->mr, 0, c->len);
-        }
-        if (roms && memory_region_is_rom(rb->mr)) {
-            memcpy(host, c->data, c->len);
         }
     }
     if (i != nyx_ram->len) {
@@ -277,7 +275,7 @@ uint32_t nyx_snapshot_restore(void)
     } else {
         qemu_devices_reset(RESET_TYPE_SNAPSHOT_LOAD);
     }
-    pages = nyx_ram_restore(true);
+    pages = nyx_ram_restore();
     nyx_device_load();
     memory_region_transaction_commit();
 
