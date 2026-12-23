@@ -433,11 +433,13 @@ static void nyx_next_exec(NyxState *s, NyxRequest request)
     nyx_sync(s);
 
     /*
-     * The restore sets the guest TSC, which then runs in host time: nothing
-     * slow, the frontend least of all, may come between it and vm_start().
-     * It also precedes the first execution, so that all of them start from the
-     * same just-restored state. dirty_pages thus reaches the frontend with the
-     * result of the execution that follows the restore.
+     * The restore ends by setting the guest TSC, which then runs in host
+     * time: nothing slow, the frontend least of all, may come between
+     * nyx_snapshot_resume() and vm_start(). The payload goes in before it,
+     * while the vCPU state need not be read back from KVM.
+     * The restore also precedes the first execution, so that all of them start
+     * from the same just-restored state. dirty_pages thus reaches the frontend
+     * with the result of the execution that follows the restore.
      */
     r->dirty_pages = nyx_snapshot_restore();
     r->reloaded = 1;
@@ -447,6 +449,7 @@ static void nyx_next_exec(NyxState *s, NyxRequest request)
         nyx_submit_cr3(s, cpu, s->fast_acquire_arg);
         nyx_acquire(s);
     }
+    nyx_snapshot_resume();
     nyx_start_clock(s);
 }
 
@@ -895,7 +898,7 @@ static void nyx_io_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
     NyxState *s = opaque;
     CPUState *cpu = current_cpu;
-    CPUX86State *env;
+    struct kvm_regs regs;
 
     if (val != NYX_HYPERCALL_MAGIC || !cpu) {
         return;
@@ -907,9 +910,17 @@ static void nyx_io_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     if (s->request != NYX_REQ_NONE) {
         return;
     }
-    cpu_synchronize_state(cpu);
-    env = cpu_env(cpu);
-    nyx_hypercall(s, cpu, env->regs[R_EBX], env->regs[R_ECX]);
+    if (kvm_vcpu_ioctl(cpu, KVM_GET_REGS, &regs) < 0) {
+        nyx_abort(s, "cannot read the registers of the hypercall");
+    }
+    /*
+     * The two hypercalls of every execution need no other vCPU state, which
+     * cpu_synchronize_state() reads whole and the next KVM_RUN writes back.
+     */
+    if (regs.rbx != NYX_HC_ACQUIRE && regs.rbx != NYX_HC_RELEASE) {
+        cpu_synchronize_state(cpu);
+    }
+    nyx_hypercall(s, cpu, regs.rbx, regs.rcx);
 }
 
 static uint64_t nyx_io_read(void *opaque, hwaddr addr, unsigned size)

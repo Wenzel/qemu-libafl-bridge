@@ -11,6 +11,7 @@
 #include "qapi/error.h"
 #include "exec/ramlist.h"
 #include "exec/target_page.h"
+#include "hw/boards.h"
 #include "io/channel-buffer.h"
 #include "migration/blocker.h"
 #include "migration/global_state.h"
@@ -21,6 +22,7 @@
 #include "system/kvm.h"
 #include "system/memory.h"
 #include "system/ramblock.h"
+#include "system/reset.h"
 #include "system/runstate.h"
 #include "cpu.h"
 #include "nyx.h"
@@ -82,11 +84,6 @@ static void nyx_device_load(void)
         exit(1);
     }
 
-    /*
-     * Keep KVM state from being read back over what is loaded. The caller
-     * writes the loaded CPU state to KVM.
-     */
-    cpu_synchronize_all_pre_loadvm();
     if (qemu_loadvm_state_main(f, migration_incoming_get_current(),
                                &err) < 0) {
         error_reportf_err(err, "nyx: loading device state failed: ");
@@ -95,46 +92,29 @@ static void nyx_device_load(void)
     qemu_fclose(f);
 }
 
-static void nyx_tsc_write(CPUState *cpu, run_on_cpu_data tsc)
+/*
+ * Write a TSC far from env->tsc to KVM. KVM takes a TSC within one second of
+ * where the previously written one would be by now as a retry of that write
+ * and keeps the old offset: env->tsc, the same in every restore, only takes
+ * effect after a far-off value.
+ */
+static void nyx_tsc_unsettle(CPUState *cpu, run_on_cpu_data unused)
 {
     struct {
         struct kvm_msrs info;
         struct kvm_msr_entry entry;
     } msr = {
         .info.nmsrs = 1,
-        .entry = { .index = MSR_IA32_TSC, .data = tsc.host_ulong },
+        .entry = {
+            .index = MSR_IA32_TSC,
+            .data = X86_CPU(cpu)->env.tsc ^ (1ULL << 62),
+        },
     };
 
     if (kvm_vcpu_ioctl(cpu, KVM_SET_MSRS, &msr) != 1) {
         error_report("nyx: writing the TSC of vCPU %d failed", cpu->cpu_index);
         exit(1);
     }
-}
-
-/*
- * Write env->tsc ^ @flip to KVM. KVM takes a TSC within one second of where
- * the previously written one would be by now as a retry of that write and
- * keeps the old offset, so a value only takes effect after a far-off one.
- */
-static void nyx_tsc_set(uint64_t flip)
-{
-    CPUState *cpu;
-
-    CPU_FOREACH(cpu) {
-        run_on_cpu(cpu, nyx_tsc_write,
-                   RUN_ON_CPU_HOST_ULONG(X86_CPU(cpu)->env.tsc ^ flip));
-    }
-}
-
-/*
- * Set the TSC back to env->tsc, its value when the VM stopped or the loaded
- * one. It runs on while the VM is stopped, but kvmclock continues from its
- * stop value at vm_start(): done last, the two stay in step for the guest.
- */
-static void nyx_tsc_rewind(void)
-{
-    nyx_tsc_set(1ULL << 62);
-    nyx_tsc_set(0);
 }
 
 /*
@@ -260,14 +240,11 @@ void nyx_snapshot_create(void)
 
     cpu_physical_memory_read(X86_CPU(first_cpu)->env.wall_clock_msr,
                              nyx_wall_clock, sizeof(nyx_wall_clock));
-
-    /* The run that continues from here starts like one after a restore. */
-    nyx_tsc_rewind();
 }
 
 uint32_t nyx_snapshot_restore(void)
 {
-    uint64_t wall_clock;
+    MachineClass *mc = MACHINE_GET_CLASS(current_machine);
     uint32_t pages;
 
     assert(nyx_ram && !runstate_is_running());
@@ -279,30 +256,53 @@ uint32_t nyx_snapshot_restore(void)
      * what the snapshot had. RAM goes before the devices because post_load
      * handlers and KVM may read guest memory.
      *
+     * The machine's reset only, not qemu_system_reset(): that one also reads
+     * the vCPU state from KVM first and writes the reset state to it after,
+     * both replaced by the load. Nothing is to read KVM's state back over
+     * what the reset and the load set: nyx_snapshot_resume() writes it.
+     *
      * The reset unmaps what the load maps again (PCI BARs, PAM). In one
      * transaction the two cancel out and KVM keeps its memory slots:
      * replacing them takes most of the time and makes KVM report many more
      * pages dirty afterwards. Guest memory accessed through an AddressSpace
      * in between has the layout the VM stopped with.
      */
+    cpu_synchronize_all_pre_loadvm();
     memory_region_transaction_begin();
-    qemu_system_reset(SHUTDOWN_CAUSE_SNAPSHOT_LOAD);
+    if (mc->reset) {
+        mc->reset(current_machine, RESET_TYPE_SNAPSHOT_LOAD);
+    } else {
+        qemu_devices_reset(RESET_TYPE_SNAPSHOT_LOAD);
+    }
     pages = nyx_ram_restore(true);
     nyx_device_load();
     memory_region_transaction_commit();
-    /* The loaded TSC must take effect before KVM arms timers against it. */
-    nyx_tsc_set(1ULL << 62);
+
+    return pages;
+}
+
+void nyx_snapshot_resume(void)
+{
+    uint64_t wall_clock = X86_CPU(first_cpu)->env.wall_clock_msr;
+    CPUState *cpu;
+
+    /*
+     * One write of the whole state, which sets the TSC to env->tsc and then
+     * arms the LAPIC timer against it. The TSC runs on from here while
+     * kvmclock continues from its stop value at vm_start(): done last, the
+     * two stay in step for the guest.
+     */
+    CPU_FOREACH(cpu) {
+        run_on_cpu(cpu, nyx_tsc_unsettle, RUN_ON_CPU_NULL);
+    }
     cpu_synchronize_all_post_init();
+
     /*
      * Loading MSR_KVM_WALL_CLOCK makes KVM write the current wall clock to
      * the guest, the one write to RAM after the pages were restored.
      */
-    wall_clock = X86_CPU(first_cpu)->env.wall_clock_msr;
     if (wall_clock) {
         cpu_physical_memory_write(wall_clock, nyx_wall_clock,
                                   sizeof(nyx_wall_clock));
     }
-    nyx_tsc_rewind();
-
-    return pages;
 }

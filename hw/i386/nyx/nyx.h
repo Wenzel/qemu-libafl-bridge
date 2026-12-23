@@ -22,14 +22,25 @@
  * (vm_stop() completed, so every vCPU is parked outside KVM_RUN).
  */
 
-/* Copy all RAM and device state, then start dirty tracking. Called once. */
+/*
+ * Copy all RAM and device state, then start dirty tracking. Called once, and
+ * followed by a restore: the guest's TSC is not kept from running on.
+ */
 void nyx_snapshot_create(void);
 
 /*
  * Put RAM pages dirtied since the last create/restore and all device state
  * back to the root snapshot. Returns the number of RAM pages copied back.
+ * The vCPU state is the snapshot's in QEMU only (guest memory can be accessed
+ * through the vCPU) until nyx_snapshot_resume().
  */
 uint32_t nyx_snapshot_restore(void);
+
+/*
+ * Write the restored vCPU state to KVM. This sets the guest's TSC, which then
+ * runs in host time: call it last before vm_start().
+ */
+void nyx_snapshot_resume(void);
 
 /*
  * Intel PT tracing through perf, decoded by libxdc into the coverage bitmap
