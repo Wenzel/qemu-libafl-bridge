@@ -14,6 +14,10 @@
  * thread and ends with vm_start(). The root snapshot is therefore taken, and
  * the guest always resumes, just past the hypercall.
  *
+ * A hypercall that ends the execution, as nearly every execution does, skips
+ * the two trips through the main loop: it queues nyx_restore_on_vcpu() on its
+ * own vCPU, which runs after the KVM_RUN that completes the "out".
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -23,11 +27,13 @@
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
+#include "block/block.h"
 #include "chardev/char-fe.h"
 #include "hw/i386/vmport.h"
 #include "hw/isa/isa.h"
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
+#include "system/cpu-timers.h"
 #include "system/hw_accel.h"
 #include "system/kvm.h"
 #include "system/runstate.h"
@@ -114,7 +120,7 @@ typedef struct NyxReqDataBulk {
 
 QEMU_BUILD_BUG_ON(sizeof(NyxReqDataBulk) != NYX_PAGE_SIZE);
 
-/* Work for nyx_bh(), which needs the VM stopped. */
+/* Work for nyx_bh() or nyx_restore_on_vcpu(), which needs the VM stopped. */
 typedef enum NyxRequest {
     NYX_REQ_NONE,
     NYX_REQ_SNAPSHOT,   /* take the root snapshot */
@@ -311,6 +317,20 @@ static void nyx_request(NyxState *s, NyxRequest request)
     vm_stop(RUN_STATE_PAUSED);
 }
 
+static void nyx_restore_on_vcpu(CPUState *cpu, run_on_cpu_data data);
+
+/* The hypercall handler ended the execution. */
+static void nyx_request_restore(NyxState *s, CPUState *cpu)
+{
+    /* Set until the restore is served: the timeout then leaves it alone. */
+    s->request = NYX_REQ_RESTORE;
+    /*
+     * Queued work makes the vCPU leave its next KVM_RUN at once, which is
+     * all KVM needs to complete the "out", and runs before the one after.
+     */
+    async_run_on_cpu(cpu, nyx_restore_on_vcpu, RUN_ON_CPU_HOST_PTR(s));
+}
+
 static void nyx_acquire(NyxState *s)
 {
     if (s->fuzzing) {
@@ -384,7 +404,7 @@ static void nyx_crash(NyxState *s, CPUState *cpu, uint8_t code,
     }
     nyx_set_misc(s, code, reason, len);
     nyx_end_exec(s, cpu, code);
-    nyx_request(s, NYX_REQ_RESTORE);
+    nyx_request_restore(s, cpu);
 }
 
 /*
@@ -436,8 +456,8 @@ static void nyx_next_exec(NyxState *s, NyxRequest request)
     /*
      * The restore ends by setting the guest TSC, which then runs in host
      * time: nothing slow, the frontend least of all, may come between
-     * nyx_snapshot_resume() and vm_start(). The payload goes in before it,
-     * while the vCPU state need not be read back from KVM.
+     * nyx_snapshot_resume() and the guest running again. The payload goes in
+     * before it, while the vCPU state need not be read back from KVM.
      * The restore also precedes the first execution, so that all of them start
      * from the same just-restored state. dirty_pages thus reaches the frontend
      * with the result of the execution that follows the restore.
@@ -488,6 +508,51 @@ static void nyx_bh(void *opaque)
     }
     s->stale_shutdown = qemu_shutdown_requested_get() != SHUTDOWN_CAUSE_NONE;
     vm_start();
+}
+
+/*
+ * vCPU thread, BQL held, the "out" of the hypercall completed: KVM has the
+ * state a vm_stop() would find there.
+ *
+ * What nyx_bh() does, without the vm_stop() and the vm_start() around it.
+ * Device and clock code still sees the stop and the start it relies on (the
+ * virtual clock frozen for the "timer" section, kvmclock and PIT read from
+ * KVM, then written back from what was loaded), through the calls of
+ * do_vm_stop() and vm_prepare_start(), in their order. Left out:
+ *  - pause_all_vcpus() and resume_all_vcpus(): the only vCPU is right here,
+ *    and the BQL, held from the stop to the start, keeps the timers of the
+ *    virtual clock from running in between;
+ *  - bdrv_flush_all(): a restore does not read the disk images;
+ *  - the QMP STOP and RESUME events of every execution.
+ */
+static void nyx_restore_on_vcpu(CPUState *cpu, run_on_cpu_data data)
+{
+    NyxState *s = data.host_ptr;
+
+    if (cpu_is_stopped(cpu)) {
+        /*
+         * The main thread is stopping the VM (guest shutdown, monitor) and
+         * waits for this vCPU, the BQL released: have nyx_bh() serve the
+         * request once the VM is stopped.
+         */
+        nyx_request(s, NYX_REQ_RESTORE);
+        return;
+    }
+    /* Served here: nyx_vm_state_change() is to take this stop for another's. */
+    s->request = NYX_REQ_NONE;
+
+    runstate_set(RUN_STATE_PAUSED);
+    cpu_disable_ticks();
+    vm_state_notify(false, RUN_STATE_PAUSED);
+    bdrv_drain_all();
+
+    nyx_next_exec(s, NYX_REQ_RESTORE);
+    /* As in nyx_bh(): the main loop may not have served that request yet. */
+    s->stale_shutdown = qemu_shutdown_requested_get() != SHUTDOWN_CAUSE_NONE;
+
+    cpu_enable_ticks();
+    runstate_set(RUN_STATE_RUNNING);
+    vm_state_notify(true, RUN_STATE_RUNNING);
 }
 
 static void nyx_vm_state_change(void *opaque, bool running, RunState state)
@@ -613,7 +678,7 @@ static void nyx_release(NyxState *s, CPUState *cpu, uint64_t starved)
     }
     nyx_end_exec(s, cpu, starved ? NYX_RC_STARVED : NYX_RC_SUCCESS);
     if (s->reload_mode) {
-        nyx_request(s, NYX_REQ_RESTORE);
+        nyx_request_restore(s, cpu);
     }
 }
 
@@ -858,7 +923,7 @@ static void nyx_hypercall(NyxState *s, CPUState *cpu, uint64_t id, uint64_t arg)
             nyx_submit_cr3(s, cpu, arg);
             nyx_acquire(s);
         } else if (s->request == NYX_REQ_SNAPSHOT) {
-            /* After the snapshot and every restore, nyx_bh() does that. */
+            /* After the snapshot and every restore, nyx_next_exec() does. */
             s->fast_acquire = true;
             s->fast_acquire_arg = arg;
         }
