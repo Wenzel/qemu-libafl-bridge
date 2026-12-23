@@ -744,7 +744,14 @@ static MemoryRegion *memory_region_get_flatview_root(MemoryRegion *mr)
 }
 
 /* Render a memory topology into a list of disjoint absolute ranges. */
-static FlatView *generate_memory_topology(MemoryRegion *mr)
+/*
+ * Render the FlatView of @mr. When it has the ranges of @old, the view it had
+ * before, @old is kept: its dispatch tree is the same, and the address spaces
+ * using it see no change of topology. A transaction that only toggled regions
+ * back and forth (a device reset followed by a snapshot load) then costs the
+ * rendering alone.
+ */
+static FlatView *generate_memory_topology(MemoryRegion *mr, FlatView *old)
 {
     int i;
     FlatView *view;
@@ -757,6 +764,21 @@ static FlatView *generate_memory_topology(MemoryRegion *mr)
                              false, false, false);
     }
     flatview_simplify(view);
+
+    if (old && old->nr == view->nr) {
+        for (i = 0; i < view->nr; i++) {
+            if (!flatrange_equal(&old->ranges[i], &view->ranges[i]) ||
+                old->ranges[i].dirty_log_mask != view->ranges[i].dirty_log_mask) {
+                break;
+            }
+        }
+        if (i == view->nr) {
+            flatview_destroy(view);
+            flatview_ref(old);
+            g_hash_table_replace(flat_views, mr, old);
+            return old;
+        }
+    }
 
     view->dispatch = address_space_dispatch_new(view);
     for (i = 0; i < view->nr; i++) {
@@ -1047,7 +1069,7 @@ static void flatviews_init(void)
     flat_views = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
                                        (GDestroyNotify) flatview_unref);
     if (!empty_view) {
-        empty_view = generate_memory_topology(NULL);
+        empty_view = generate_memory_topology(NULL, NULL);
         /* We keep it alive forever in the global variable.  */
         flatview_ref(empty_view);
     } else {
@@ -1058,12 +1080,10 @@ static void flatviews_init(void)
 
 static void flatviews_reset(void)
 {
+    GHashTable *old_views = flat_views;
     AddressSpace *as;
 
-    if (flat_views) {
-        g_hash_table_unref(flat_views);
-        flat_views = NULL;
-    }
+    flat_views = NULL;
     flatviews_init();
 
     /* Render unique FVs */
@@ -1074,7 +1094,11 @@ static void flatviews_reset(void)
             continue;
         }
 
-        generate_memory_topology(physmr);
+        generate_memory_topology(physmr, old_views ?
+                                 g_hash_table_lookup(old_views, physmr) : NULL);
+    }
+    if (old_views) {
+        g_hash_table_unref(old_views);
     }
 }
 
@@ -1129,7 +1153,7 @@ static void address_space_update_topology(AddressSpace *as)
 
     flatviews_init();
     if (!g_hash_table_lookup(flat_views, physmr)) {
-        generate_memory_topology(physmr);
+        generate_memory_topology(physmr, NULL);
     }
     address_space_set_flatview(as);
 }
